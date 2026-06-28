@@ -1,0 +1,55 @@
+import time
+import requests
+
+# TELEGRAM SETTINGS
+BOT_TOKEN = "8603690746:AAECuTPGbylpu9o7aLE4kLynYuH2XnJjC4I"
+CHAT_ID = "8603690746"
+
+# Send message to Telegram
+def send_telegram(message):
+    url = f"https://t.me/JGseekerbot"
+
+    data = {
+        "8603690746": CHAT_ID,
+        "text": message
+    }
+
+    requests.post(url, data=data)
+
+# Check DexScreener for Solana pairs
+def check_tokens():
+    url = "https://api.dexscreener.com/latest/dex/search?q=solana"
+
+    response = requests.get(url)
+    data = response.json()
+
+    pairs = data["pairs"][:5]   # first 5 tokens
+
+    for pair in pairs:
+        name = pair["baseToken"]["name"]
+        price = pair["priceUsd"]
+        volume = pair["volume"]["h24"]
+
+        message = f"""
+🚀 Coin Found
+
+Name: {name}
+Price: ${price}
+24H Volume: ${volume}
+"""
+
+        print(message)
+        send_telegram(message)
+
+# Main loop
+def main():
+    print("Bot started...")
+
+    send_telegram("Meme coin bot online ✅")
+
+    while True:
+        check_tokens()
+        time.sleep(60)   # check every 60 sec
+
+if __name__ == "__main__":
+    main()
