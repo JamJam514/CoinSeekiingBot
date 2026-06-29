@@ -1,0 +1,14 @@
+# Secrets and local env
+.env
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Runtime artifacts
+bot.log
+logs/
+last_category_snapshot.json
+
+# Editor settings
+.vscode/

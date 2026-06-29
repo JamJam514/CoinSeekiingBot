@@ -1,0 +1,3 @@
+#!/bin/bash
+# Quick shortcut: ./test
+exec "$(dirname "$0")/bot" test

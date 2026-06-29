@@ -1,0 +1,3 @@
+#!/bin/bash
+# Quick shortcut: ./start
+exec "$(dirname "$0")/bot" start

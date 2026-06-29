@@ -1,0 +1,3 @@
+#!/bin/bash
+# Quick shortcut: ./restart
+exec "$(dirname "$0")/bot" restart

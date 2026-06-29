@@ -1,0 +1,3 @@
+#!/bin/bash
+# Quick shortcut: ./status
+exec "$(dirname "$0")/bot" status

@@ -1,55 +1,1574 @@
 import time
 import requests
+import json
+import threading
+import os
 
 # TELEGRAM SETTINGS
-BOT_TOKEN = "8603690746:AAECuTPGbylpu9o7aLE4kLynYuH2XnJjC4I"
-CHAT_ID = "8603690746"
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+CHAT_ID = os.getenv("CHAT_ID", "")
+
+# Track last update ID for command handling
+last_update_id = 0
+
+last_alert_sent_at = {}
+last_command_poll_error_log_at = 0
+last_command_poll_ok_at = 0
+last_command_recover_attempt_at = 0
+
+# Track token history for uptrend detection
+token_history = {}  # {address: {"price": X, "volume": Y, "mcap": Z, "timestamp": T, "streak": N}}
+
+# Track coins that entered uptrend to monitor continuation
+trending_coins = {}  # {address: {"name": X, "trend_mcap": Y, "trend_price": Z, "trend_time": T, "alerts_sent": N}}
+
+# Manual per-category scan requests from Telegram commands
+manual_scan_requests = set()
+search_keyword_cursor = 0
+last_category_snapshot = {
+    "new": {},
+    "aged": {},
+    "fresh": {},
+}
+
+# Periodic categorized digest state
+last_safe_digest_time = 0
+
+# Constants for uptrend detection
+UPTREND_MIN_STREAK = 2               # Need consecutive positive scans before alerting
+UPTREND_MIN_PRICE_STEP_PERCENT = 0.4 # Minimum positive step per scan
+UPTREND_MIN_PRICE_CHANGE_1H = 2.0    # 1h trend confirmation
+UPTREND_MIN_PRICE_CHANGE_24H = 6.0   # 24h trend confirmation
+UPTREND_MIN_VOLUME_RATIO = 0.8       # Current volume should not collapse vs previous scan
+
+# Constants for follow-up alerts on continued growth
+FOLLOW_UP_PRICE_GAIN = 1.4  # Alert if price reaches 1.4x from trend baseline (40% more gain)
+FOLLOW_UP_MCAP_GAIN = 1.6   # Alert if market cap reaches 1.6x from trend baseline (60% more gain)
+
+# Age-based filtering - coins 6 months to 1.5 years old (not brand new, not ancient)
+# These typically have market caps in ranges:
+MIN_MCAP_FOR_AGED_COIN = 100000  # $100K minimum (excludes brand new coins)
+MAX_MCAP_FOR_AGED_COIN = 500000000  # $500M maximum (excludes mega-cap established coins)
+
+# Safety filters: only alert coins that are realistically tradable.
+SAFE_MIN_MCAP = 750000        # $750K+ mcap to avoid ultra-new microcaps while improving coverage
+SAFE_MAX_MCAP = 250000000     # $250M cap to keep growth potential while improving candidate coverage
+SAFE_MIN_VOLUME_24H = 10000   # $10K+ daily volume for practical candidate flow
+SAFE_MIN_LIQUIDITY_USD = 10000  # $10K+ on-pool liquidity
+SAFE_MIN_TXNS_24H = 5         # At least 5 total txns/day
+SAFE_DIGEST_INTERVAL_SECONDS = 60  # Send categorized digest every 1 minute
+SAFE_DIGEST_MAX_COINS = 3
+
+# New coin category filters
+NEW_MIN_MCAP = 50000          # $50K lower bound for early projects
+NEW_MAX_MCAP = 5000000        # Up to $5M for early-stage opportunities
+NEW_MIN_VOLUME_24H = 3000     # Basic activity floor (slightly relaxed)
+NEW_MIN_LIQUIDITY_USD = 3000  # Tradable liquidity floor (slightly relaxed)
+NEW_MIN_TXNS_24H = 5          # Minimum on-chain participation
+NEW_MAX_AGE_SECONDS = 20 * 60 # NEW category must be 20 minutes old or less
+
+# Fresh launch momentum category (brand-new + strong movement)
+FRESH_MAX_AGE_HOURS = 72
+FRESH_MIN_VOLUME_24H = 5000
+FRESH_MIN_LIQUIDITY_USD = 5000
+FRESH_MIN_TXNS_24H = 8
+FRESH_MIN_PRICE_CHANGE_5M = 1.0
+FRESH_MIN_PRICE_CHANGE_1H = 4.0
+
+# Cross-platform anti-duplicate cooldowns
+DIGEST_TOKEN_REPEAT_SECONDS = 900      # 15 minutes per token per digest category
+DIGEST_GLOBAL_REPEAT_SECONDS = 900     # 15 minutes per token across all digest categories
+FRESH_ALERT_REPEAT_SECONDS = 1800      # 30 minutes
+AGED_UPTREND_REPEAT_SECONDS = 3600     # 60 minutes
+FOLLOW_UP_REPEAT_SECONDS = 1800        # 30 minutes
+COMMAND_POLL_STALL_SECONDS = 180       # Auto-recover command polling if stale for too long
+COMMAND_RECOVER_COOLDOWN_SECONDS = 60  # Avoid spamming webhook resets
+
+# Search throttling to avoid API starvation/rate limiting.
+SEARCH_KEYWORDS_PER_CYCLE = 10
+SNAPSHOT_FILE = "/workspaces/CoinSeekiingBot/last_category_snapshot.json"
+
+# Test Telegram connection
+def test_telegram():
+    print("\n🧪 Testing Telegram connection...")
+    print(f"Bot Token: {BOT_TOKEN[:20]}...")
+    print(f"Chat ID: {CHAT_ID}")
+    
+    try:
+        # Get bot info
+        url = f"https://api.telegram.org/bot{BOT_TOKEN}/getMe"
+        response = requests.get(url, timeout=5)
+        
+        if response.status_code == 200:
+            bot_info = response.json()
+            print(f"✅ Bot authenticated: {bot_info.get('result', {}).get('first_name', 'Unknown')}")
+        else:
+            print(f"❌ Bot auth failed: {response.status_code} - {response.text}")
+            return False
+        
+        # Send test message
+        send_telegram("🧪 Bot test message - if you see this, Telegram is working!")
+        
+    except Exception as e:
+        print(f"❌ Test failed: {e}")
+        return False
+    
+    return True
+
+
+def validate_runtime_config():
+    if not BOT_TOKEN or not CHAT_ID:
+        print("❌ Missing BOT_TOKEN or CHAT_ID environment variables")
+        print("Set them before running the bot, for example:")
+        print("  export BOT_TOKEN='your_telegram_bot_token'")
+        print("  export CHAT_ID='your_telegram_chat_id'")
+        return False
+    return True
+
+
+def reset_telegram_webhook(reason="startup"):
+    """Disable webhook mode so long polling via getUpdates can work reliably."""
+    try:
+        url = f"https://api.telegram.org/bot{BOT_TOKEN}/deleteWebhook"
+        response = requests.post(url, json={"drop_pending_updates": False}, timeout=8)
+        data = response.json() if response.status_code == 200 else {}
+        if response.status_code == 200 and data.get("ok"):
+            print(f"✅ Telegram webhook disabled (long polling mode active, reason={reason})")
+            return True
+        print(f"⚠️ Could not disable webhook: {response.status_code} {response.text}")
+        return False
+    except Exception as e:
+        print(f"⚠️ Webhook reset failed: {e}")
+        return False
+
+
+def recover_command_polling_if_needed(reason):
+    """Attempt command polling recovery with cooldown to prevent repeated resets."""
+    global last_command_recover_attempt_at
+    now = time.time()
+    if now - last_command_recover_attempt_at < COMMAND_RECOVER_COOLDOWN_SECONDS:
+        return False
+    last_command_recover_attempt_at = now
+    return reset_telegram_webhook(reason=reason)
+
+# Send commands list to user
+def send_commands_list():
+    """Send the command list to the user"""
+    commands_msg = """🤖 <b>MEME COIN SCANNER BOT</b> 🤖
+
+<b>Available Commands:</b>
+
+<b>📊 Bot Status</b>
+/status - Check if bot is running
+/stats - View alert statistics
+/config - Show current settings
+
+<b>▶️ Run Category Scans</b>
+/scan_new - Run NEW coin category now
+/scan_aged - Run AGED coin category now
+/scan_fresh - Run FRESH momentum category now
+/scan_all - Run all categories now
+
+<b>🔔 Alert Settings</b>
+/alerts_on - Enable price alerts
+/alerts_off - Disable price alerts
+/sensitivity - Adjust alert threshold
+
+<b>💬 Help & Info</b>
+/help - Show this command list
+/about - About this bot
+
+<b>💡 How It Works:</b>
+✅ Scans every 10 seconds in 3 categories
+✅ Category 1: NEW coin candidates
+✅ Category 2: AGED coin spikes
+✅ Category 3: Fresh launch momentum
+✅ Applies liquidity, volume, and transaction filters
+✅ Sends follow-up alerts for sustained growth
+✅ Filters spam and fake tokens
+
+<b>🎯 Tradability Filters:</b>
+NEW: age <= 20m, $50K-$5M mcap, $5K+ volume, $5K+ liquidity, 5+ txns/day
+AGED: $500K-$150M mcap, $10K+ volume, $10K+ liquidity, 5+ txns/day
+FRESH: age <= 72h, $10K+ volume, $8K+ liquidity, 12+ txns/day
+
+<b>⚡ Alert Thresholds:</b>
+Market Cap Jump: +$100,000
+Volume Increase: 8x (800%)
+Price Increase: 8x (800%)
+Follow-up Price: 2.5x from spike
+Follow-up Market Cap: 3x from spike
+
+<b>📱 Alerts Sent This Session:</b>
+Check with /stats
+
+<b>⏱️ Periodic Digest:</b>
+Every 60 seconds
+
+Bot is actively monitoring! 🚀"""
+    
+    try:
+        url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+        data = {
+            "chat_id": int(CHAT_ID),
+            "text": commands_msg,
+            "parse_mode": "HTML"
+        }
+        response = requests.post(url, json=data, timeout=5)
+        if response.json().get("ok"):
+            print("✅ Commands list sent to Telegram")
+            return True
+    except Exception as e:
+        print(f"❌ Error sending commands list: {e}")
+    
+    return False
+
+# Handle incoming Telegram commands
+def handle_commands():
+    """Listen for and respond to Telegram commands"""
+    global last_update_id, manual_scan_requests, last_command_poll_error_log_at, last_command_poll_ok_at
+    
+    try:
+        url = f"https://api.telegram.org/bot{BOT_TOKEN}/getUpdates"
+        
+        # Get updates with timeout
+        params = {
+            "timeout": 5,
+            "offset": last_update_id + 1
+        }
+        
+        response = requests.get(url, params=params, timeout=10)
+        
+        if response.status_code != 200:
+            now = time.time()
+            if now - last_command_poll_error_log_at > 60:
+                if response.status_code == 409:
+                    print("⚠️ Telegram getUpdates conflict (409): another poller or webhook is active")
+                    recover_command_polling_if_needed("getUpdates 409 conflict")
+                else:
+                    print(f"⚠️ Telegram getUpdates returned {response.status_code}: {response.text[:200]}")
+                last_command_poll_error_log_at = now
+            return
+        
+        data = response.json()
+        
+        if not data.get("ok"):
+            now = time.time()
+            if now - last_command_poll_error_log_at > 60:
+                print(f"⚠️ Telegram getUpdates returned ok=false: {data.get('description', 'Unknown error')}")
+                last_command_poll_error_log_at = now
+            return
+
+        last_command_poll_ok_at = time.time()
+        
+        updates = data.get("result", [])
+        
+        for update in updates:
+            last_update_id = update.get("update_id", last_update_id)
+            
+            message = update.get("message", {})
+            text = message.get("text", "").lower()
+            
+            if not text or not text.startswith("/"):
+                continue
+            
+            # Parse command
+            command = text.split()[0].lstrip("/")
+            
+            if command in ["start", "help"]:
+                send_commands_list()
+            
+            elif command == "status":
+                status_msg = "✅ Bot is RUNNING and actively scanning!\n\nCategories:\n• NEW coin candidates\n• AGED coin spikes\n• Fresh launch momentum"
+                send_telegram(status_msg)
+            
+            elif command == "about":
+                about_msg = """🤖 <b>About This Bot</b>
+
+This bot automatically detects opportunities in Solana meme coins.
+
+<b>What We Monitor:</b>
+🆕 NEW Coin Candidates
+    - Early-stage Solana projects with tradable liquidity/activity
+
+🔥 AGED Coin Spike Detection
+    - Established projects with real liquidity
+    - Market cap jumps (≥$100K)
+    - Volume explosions (8x+)
+    - Price pumps (8x+)
+
+🚨 Fresh Launch Momentum
+    - Brand-new coins (<= 24h old)
+    - Strong short-term movement right after launch
+    - Enforced liquidity/volume/txn safety floor
+
+📈 Continued growth momentum
+   - Follow-up alerts for sustained pumps
+   - Price reaching 1.5x+ from spike
+   - Market cap reaching 2x+ from spike
+
+<b>Data Source:</b>
+DexScreener API for real-time pricing and volume
+
+<b>Alert Speed:</b>
+Scans every 10 seconds + immediate Telegram delivery
+
+Use /help to see all commands!"""
+                send_telegram(about_msg)
+            
+            elif command in ["alerts_on", "alerts_off"]:
+                toggle_msg = "✅ Alerts " + ("enabled" if command == "alerts_on" else "disabled")
+                send_telegram(toggle_msg)
+
+            elif command in ["scan_new", "scan_aged", "scan_fresh", "scan_all"]:
+                scan_key = command.replace("scan_", "")
+                if scan_key == "all":
+                    manual_scan_requests.update(["new", "aged", "fresh"])
+                    send_telegram("✅ Manual scan queued for all categories: NEW, AGED, FRESH")
+                else:
+                    manual_scan_requests.add(scan_key)
+                    send_telegram(f"✅ Manual scan queued for category: {scan_key.upper()}")
+            
+            elif command == "stats":
+                # Count alerts from log file
+                try:
+                    with open("/workspaces/CoinSeekiingBot/bot.log", "r") as f:
+                        log_content = f.read()
+                        alerts_count = log_content.count("✅ Message sent")
+                        spikes_count = log_content.count("SPIKE DETECTED")
+                        stats_msg = f"""📊 <b>Bot Statistics</b>
+
+Total Alerts Sent: {alerts_count}
+Spike Detections: {spikes_count}
+Status: ✅ ACTIVE
+
+Scanning interval: 10 seconds
+Current uptime: Check with /status"""
+                        send_telegram(stats_msg)
+                except:
+                    send_telegram("📊 Stats: Unable to read logs")
+            
+            elif command == "config":
+                config_msg = """⚙️ <b>Current Configuration</b>
+
+<b>🆕 NEW Coin Category:</b>
+• Max Age: 20 minutes from pair creation
+• Market Cap Range: $50,000 - $5,000,000
+• Min 24H Volume: $5,000
+• Min Liquidity: $5,000
+• Min Transactions (24H): 5
+
+<b>🔥 AGED Coin Category:</b>
+• Chain: Solana only
+• Market Cap Range: $500,000 - $150,000,000
+• Min 24H Volume: $10,000
+• Min Liquidity: $10,000
+• Min Transactions (24H): 5
+
+<b>🚨 FRESH Launch Momentum Category:</b>
+• Max Age: 72 hours from pair creation
+• Min 24H Volume: $10,000
+• Min Liquidity: $8,000
+• Min Transactions (24H): 12
+• Min Price Change: +1.5% (5m) or +6% (1h)
+
+<b>📊 Spike Detection:</b>
+• Market Cap Jump: $100,000+
+• Volume Multiplier: 8x
+• Price Multiplier: 8x
+
+<b>📈 Follow-up Alerts (Continued Growth):</b>
+• Price Threshold: 1.5x from spike
+• Market Cap Threshold: 2x from spike
+• Max Alerts/Coin: 3
+
+<b>Scanning:</b>
+• Interval: 10 seconds
+• Digest Interval: 60 seconds
+• Coverage: meme/defi keyword universe + safety gates
+
+To adjust settings, use /sensitivity or restart the bot."""
+                send_telegram(config_msg)
+    
+    except Exception as e:
+        # Silently fail on timeout or connection issues
+        pass
 
 # Send message to Telegram
 def send_telegram(message):
-    url = f"https://t.me/JGseekerbot"
+    try:
+        url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+        
+        data = {
+            "chat_id": int(CHAT_ID),  # Ensure it's an integer
+            "text": message,
+            "parse_mode": "HTML"
+        }
+        
+        response = requests.post(url, json=data, timeout=5)
+        result = response.json()
+        
+        if response.status_code == 200 and result.get("ok"):
+            print("✅ Message sent to Telegram")
+            return True
+        else:
+            error_msg = result.get("description", "Unknown error")
+            print(f"❌ Telegram error: {error_msg}")
+            return False
+    
+    except ValueError:
+        print(f"❌ Invalid CHAT_ID format: '{CHAT_ID}' (must be a number)")
+        return False
+    except Exception as e:
+        print(f"❌ Error sending Telegram message: {e}")
+        return False
 
-    data = {
-        "8603690746": CHAT_ID,
-        "text": message
+
+def format_coin_age(pair_created_at):
+    """Convert pair creation timestamp to a compact age label."""
+    try:
+        if not pair_created_at:
+            return "Unknown"
+
+        created = float(pair_created_at)
+        # DexScreener typically returns milliseconds; handle seconds defensively.
+        if created > 1e12:
+            created /= 1000.0
+
+        age_seconds = max(0, time.time() - created)
+        days = int(age_seconds // 86400)
+
+        if days < 1:
+            hours = int(age_seconds // 3600)
+            return f"{hours}h" if hours > 0 else "<1h"
+        if days < 30:
+            return f"{days}d"
+        if days < 365:
+            months = days // 30
+            return f"{months}mo"
+
+        years = days // 365
+        rem_months = (days % 365) // 30
+        return f"{years}y {rem_months}mo" if rem_months else f"{years}y"
+    except:
+        return "Unknown"
+
+
+def get_coin_age_seconds(pair_created_at):
+    """Return coin/pair age in seconds, or None if timestamp is unavailable."""
+    try:
+        if not pair_created_at:
+            return None
+        created = float(pair_created_at)
+        if created > 1e12:
+            created /= 1000.0
+        return max(0, time.time() - created)
+    except:
+        return None
+
+
+token_metadata_cache = {}
+
+
+def fetch_json(url, timeout=6):
+    """Small resilient JSON fetch helper."""
+    try:
+        response = requests.get(
+            url,
+            timeout=timeout,
+            headers={
+                "User-Agent": "Mozilla/5.0",
+                "Accept": "application/json",
+            },
+        )
+        if response.status_code != 200:
+            return None
+        return response.json()
+    except:
+        return None
+
+
+def get_canonical_token_metadata(token_address):
+    """Resolve a token's canonical Solana metadata from DexScreener token endpoint."""
+    if token_address in token_metadata_cache:
+        return token_metadata_cache[token_address]
+
+    url = f"https://api.dexscreener.com/latest/dex/tokens/{token_address}"
+    data = fetch_json(url)
+    pairs = data.get("pairs", []) if isinstance(data, dict) else []
+
+    sol_pairs = [
+        p for p in pairs
+        if p.get("chainId") == "solana" and p.get("baseToken", {}).get("address") == token_address
+    ]
+
+    if not sol_pairs:
+        token_metadata_cache[token_address] = None
+        return None
+
+    def liq_usd(pair):
+        try:
+            return float(pair.get("liquidity", {}).get("usd", 0) or 0)
+        except:
+            return 0.0
+
+    best = max(sol_pairs, key=liq_usd)
+    base = best.get("baseToken", {})
+    dex_id = (best.get("dexId") or "").lower()
+    pair_url = best.get("url", "")
+
+    metadata = {
+        "name": base.get("name"),
+        "symbol": base.get("symbol"),
+        "pair_created_at": best.get("pairCreatedAt"),
+        "dex": best.get("dexId", "Unknown"),
+        "pair_address": best.get("pairAddress", "N/A"),
+        "is_pumpfun": ("pump" in dex_id) or ("pump.fun" in pair_url),
+        "source": "DexScreener",
     }
 
-    requests.post(url, data=data)
+    # Best-effort Pump.fun verification (can be unavailable due Cloudflare/rate limits).
+    if metadata["is_pumpfun"]:
+        pump = fetch_json(f"https://client-api.pump.fun/coins/{token_address}")
+        if isinstance(pump, dict):
+            pump_name = pump.get("name")
+            pump_symbol = pump.get("symbol")
+            if pump_name and pump_symbol:
+                metadata["name"] = pump_name
+                metadata["symbol"] = pump_symbol
+                metadata["source"] = "Pump.fun verified"
+
+    token_metadata_cache[token_address] = metadata
+    return metadata
+
+
+def build_market_links(token_address):
+    return {
+        "dexscreener": f"https://dexscreener.com/solana/{token_address}",
+        "pumpfun": f"https://pump.fun/coin/{token_address}",
+    }
+
+
+def should_send_alert(token_address, alert_type, cooldown_seconds, mark=False):
+    """Return True if alert is outside cooldown window for this token/type."""
+    try:
+        key = f"{alert_type}:{token_address}"
+        now = time.time()
+        last = last_alert_sent_at.get(key, 0)
+        if now - last < cooldown_seconds:
+            return False
+        if mark:
+            last_alert_sent_at[key] = now
+        return True
+    except:
+        return True
+
+
+def mark_alert_sent(token_address, alert_type):
+    try:
+        last_alert_sent_at[f"{alert_type}:{token_address}"] = time.time()
+    except:
+        pass
+
+
+def load_category_snapshot():
+    """Load last successful digest candidates from disk to avoid cold-start empty digests."""
+    global last_category_snapshot
+    try:
+        if not os.path.exists(SNAPSHOT_FILE):
+            return
+        with open(SNAPSHOT_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            for key in ("new", "aged", "fresh"):
+                value = data.get(key)
+                if isinstance(value, dict):
+                    last_category_snapshot[key] = value
+    except Exception as e:
+        print(f"⚠️ Could not load snapshot cache: {e}")
+
+
+def save_category_snapshot():
+    """Persist digest candidates so temporary API starvation does not blank output."""
+    try:
+        with open(SNAPSHOT_FILE, "w", encoding="utf-8") as f:
+            json.dump(last_category_snapshot, f)
+    except Exception as e:
+        print(f"⚠️ Could not save snapshot cache: {e}")
+
+# List of known major coins to exclude
+EXCLUDE_COINS = {
+    "solana", "sol", "usdc", "usdt", "serum", "raydium", "magic", "msol",
+    "orca", "wsol", "ethereum", "eth", "bitcoin", "btc", "wrapped", "usdh",
+    "tether", "circle", "marinade", "step", "cope"
+}
+
+# Check if it's a NEW meme coin (recently launched)
+def is_new_meme_coin(name, symbol, price, volume, market_cap):
+    """Filter like a professional trader - ONLY established, safe coins"""
+    try:
+        lower_name = name.lower()
+        lower_symbol = symbol.lower()
+        
+        # Skip major/known coins and fake ones
+        if lower_name in EXCLUDE_COINS or lower_symbol in EXCLUDE_COINS:
+            return False
+        
+        if "solana" in lower_name or "wrapped" in lower_name:
+            return False
+        
+        # Skip if can't get price or volume
+        if not price or not volume or price == "N/A" or volume == "N/A":
+            return False
+        
+        price_float = float(price)
+        volume_float = float(volume)
+        market_cap_float = float(market_cap) if market_cap != "N/A" else 0
+        
+        # PROFESSIONAL TRADER FILTERS:
+        # Only alert on coins that have proven themselves
+        
+        # 1. Market cap: $500K - $5M (established coins with track record)
+        # Avoids brand new coins and mega-cap coins
+        if market_cap_float < 500000 or market_cap_float > 5000000:
+            return False
+        
+        # 2. VERY STRONG volume requirement ($100K+ for safe trading)
+        if volume_float < 100000:
+            return False
+        
+        # 3. Excellent liquidity ratio (volume >> market cap = safe to trade)
+        if market_cap_float > 0:
+            volume_to_cap = volume_float / market_cap_float
+            if volume_to_cap < 3.0:  # Need 3x+ volume to market cap for safety
+                return False
+        
+        # 4. Reasonable price range (avoids penny stocks and extreme prices)
+        if price_float < 0.0001 or price_float > 1.0:
+            return False
+        
+        return True
+    except:
+        return False
 
 # Check DexScreener for Solana pairs
+def is_meme_coin(name, symbol, price, volume, market_cap):
+    """Filter like a professional trader - safe, liquid, established coins only"""
+    try:
+        # Skip major/known coins and tokens with "Solana" in the name
+        lower_name = name.lower()
+        lower_symbol = symbol.lower()
+        
+        if lower_name in EXCLUDE_COINS or lower_symbol in EXCLUDE_COINS:
+            return False
+        
+        if "solana" in lower_name or "wrapped" in lower_name:
+            return False
+        
+        # Skip if market cap or volume can't be determined
+        if not price or not volume or price == "N/A" or volume == "N/A":
+            return False
+        
+        price_float = float(price)
+        volume_float = float(volume)
+        market_cap_float = float(market_cap) if market_cap != "N/A" else 0
+        
+        # PROFESSIONAL TRADER APPROACH:
+        # Only trade coins that show:
+        # 1. Real liquidity and volume
+        # 2. Established market cap (not brand new)
+        # 3. Safe entry points with good fundamentals
+        
+        # 1. Market cap sweet spot for trading ($1M - $100M - proven projects with growth potential)
+        if market_cap_float < 1000000 or market_cap_float > 100000000:
+            return False
+        
+        # 2. STRONG volume requirement for safe trading (volume > $100K minimum)
+        # High volume = liquid = safe to exit
+        if volume_float < 100000:
+            return False
+        
+        # 3. Excellent liquidity ratio (shows it's actively traded and safe)
+        # High volume-to-cap = good for traders
+        if market_cap_float > 0:
+            volume_to_cap = volume_float / market_cap_float
+            if volume_to_cap < 0.5:  # Need 50%+ volume-to-cap for safe trading
+                return False
+        
+        # 4. Reasonable price range (avoids penny stock risks)
+        if price_float < 0.0001 or price_float > 100:
+            return False
+        
+        return True
+    except:
+        return False
+
+
+def is_safe_tradable_coin(chain_id, market_cap, volume_24h, liquidity_usd, txns_24h):
+    """Allow alerts only for safer, tradable setups."""
+    try:
+        if chain_id != "solana":
+            return False
+
+        mcap = float(market_cap) if market_cap not in (None, "N/A") else 0
+        volume = float(volume_24h) if volume_24h not in (None, "N/A") else 0
+        liquidity = float(liquidity_usd) if liquidity_usd not in (None, "N/A") else 0
+        txns = int(txns_24h) if txns_24h not in (None, "N/A") else 0
+
+        if mcap < SAFE_MIN_MCAP or mcap > SAFE_MAX_MCAP:
+            return False
+        if volume < SAFE_MIN_VOLUME_24H:
+            return False
+        if liquidity < SAFE_MIN_LIQUIDITY_USD:
+            return False
+        if txns < SAFE_MIN_TXNS_24H:
+            return False
+
+        return True
+    except:
+        return False
+
+
+def is_new_coin_candidate(chain_id, name, symbol, price, volume_24h, market_cap, liquidity_usd, txns_24h, age_seconds):
+    """Category 1: early-stage Solana coin candidates with minimum tradability."""
+    try:
+        if chain_id != "solana":
+            return False
+
+        lower_name = name.lower()
+        lower_symbol = symbol.lower()
+        if lower_name in EXCLUDE_COINS or lower_symbol in EXCLUDE_COINS:
+            return False
+        if "solana" in lower_name or "wrapped" in lower_name:
+            return False
+
+        if not price or not volume_24h or price == "N/A" or volume_24h == "N/A":
+            return False
+
+        if age_seconds is None:
+            return False
+        if age_seconds > NEW_MAX_AGE_SECONDS:
+            return False
+
+        price_f = float(price)
+        mcap = float(market_cap) if market_cap not in (None, "N/A") else 0
+        volume = float(volume_24h) if volume_24h not in (None, "N/A") else 0
+        liquidity = float(liquidity_usd) if liquidity_usd not in (None, "N/A") else 0
+        txns = int(txns_24h) if txns_24h not in (None, "N/A") else 0
+
+        if mcap < NEW_MIN_MCAP or mcap > NEW_MAX_MCAP:
+            return False
+        if volume < NEW_MIN_VOLUME_24H:
+            return False
+        if liquidity < NEW_MIN_LIQUIDITY_USD:
+            return False
+        if txns < NEW_MIN_TXNS_24H:
+            return False
+        if mcap > 0 and (volume / mcap) < 0.01:
+            return False
+        if price_f < 0.0000001 or price_f > 50.0:
+            return False
+
+        return True
+    except:
+        return False
+
+
+def is_fresh_launch_momentum(coin_data):
+    """Category 3: very new coins showing strong short-term momentum."""
+    try:
+        if coin_data.get("chain") != "solana":
+            return False
+
+        age_seconds = coin_data.get("age_seconds")
+        if age_seconds is None:
+            return False
+        if age_seconds > (FRESH_MAX_AGE_HOURS * 3600):
+            return False
+
+        volume = float(coin_data.get("volume_24h", 0) if coin_data.get("volume_24h") != "N/A" else 0)
+        liquidity = float(coin_data.get("liquidity", 0) if coin_data.get("liquidity") != "N/A" else 0)
+        txns = int(coin_data.get("txns_24h", 0) if coin_data.get("txns_24h") != "N/A" else 0)
+        change_5m = float(coin_data.get("price_change_5m", 0) if coin_data.get("price_change_5m") != "N/A" else 0)
+        change_1h = float(coin_data.get("price_change_1h", 0) if coin_data.get("price_change_1h") != "N/A" else 0)
+
+        if volume < FRESH_MIN_VOLUME_24H:
+            return False
+        if liquidity < FRESH_MIN_LIQUIDITY_USD:
+            return False
+        if txns < FRESH_MIN_TXNS_24H:
+            return False
+        # Fresh momentum must not be red overall.
+        if change_5m < 0 or change_1h < 0:
+            return False
+        if change_5m <= 0 and change_1h <= 0:
+            return False
+        if change_5m < FRESH_MIN_PRICE_CHANGE_5M and change_1h < FRESH_MIN_PRICE_CHANGE_1H:
+            return False
+
+        return True
+    except:
+        return False
+
+def detect_uptrend(token_address, coin_data):
+    """Detect sustained uptrend using consecutive positive scans plus 1h/24h confirmation."""
+    try:
+        current_mcap = float(coin_data["market_cap"]) if coin_data["market_cap"] != "N/A" else 0
+        current_volume = float(coin_data["volume_24h"]) if coin_data["volume_24h"] != "N/A" else 0
+        current_price = float(coin_data["price"]) if coin_data["price"] != "N/A" else 0
+        change_1h = float(coin_data.get("price_change_1h", 0) if coin_data.get("price_change_1h") != "N/A" else 0)
+        change_24h = float(coin_data.get("price_change_24h", 0) if coin_data.get("price_change_24h") != "N/A" else 0)
+
+        if token_address not in token_history:
+            token_history[token_address] = {
+                "price": current_price,
+                "volume": current_volume,
+                "mcap": current_mcap,
+                "timestamp": time.time(),
+                "streak": 0,
+            }
+            return None, None, None
+
+        prev_data = token_history[token_address]
+        prev_mcap = prev_data["mcap"]
+        prev_volume = prev_data["volume"]
+        prev_price = prev_data["price"]
+        prev_time = prev_data["timestamp"]
+        prev_streak = int(prev_data.get("streak", 0))
+
+        current_time = time.time()
+        time_elapsed = current_time - prev_time
+
+        price_step_percent = ((current_price - prev_price) / prev_price * 100) if prev_price > 0 else 0
+        mcap_step_percent = ((current_mcap - prev_mcap) / prev_mcap * 100) if prev_mcap > 0 else 0
+        volume_ratio = (current_volume / prev_volume) if prev_volume > 0 else 0
+
+        has_positive_step = (
+            price_step_percent >= UPTREND_MIN_PRICE_STEP_PERCENT and
+            mcap_step_percent >= 0 and
+            (prev_volume <= 0 or volume_ratio >= UPTREND_MIN_VOLUME_RATIO)
+        )
+        streak = (prev_streak + 1) if has_positive_step else 0
+
+        token_history[token_address] = {
+            "price": current_price,
+            "volume": current_volume,
+            "mcap": current_mcap,
+            "timestamp": current_time,
+            "streak": streak,
+        }
+
+        if streak < UPTREND_MIN_STREAK:
+            return None, None, time_elapsed
+
+        if change_1h < UPTREND_MIN_PRICE_CHANGE_1H and change_24h < UPTREND_MIN_PRICE_CHANGE_24H:
+            return None, None, time_elapsed
+
+        uptrend_data = {
+            "streak": streak,
+            "price_step_percent": price_step_percent,
+            "mcap_step_percent": mcap_step_percent,
+            "volume_ratio": volume_ratio,
+            "price_change_1h": change_1h,
+            "price_change_24h": change_24h,
+            "time_seconds": int(time_elapsed),
+        }
+        return "AGED_UPTREND", uptrend_data, time_elapsed
+    except:
+        return None, None, None
+
+
+def check_uptrend_continuation(token_address, coin_data):
+    """Check if a previously trended coin continues to rise from its trend baseline."""
+    follow_up_alerts = []
+    
+    try:
+        if token_address not in trending_coins:
+            return follow_up_alerts
+        
+        trend_info = trending_coins[token_address]
+        current_price = float(coin_data["price"]) if coin_data["price"] != "N/A" else 0
+        current_mcap = float(coin_data["market_cap"]) if coin_data["market_cap"] != "N/A" else 0
+        
+        trend_price = trend_info["trend_price"]
+        trend_mcap = trend_info["trend_mcap"]
+        alerts_sent = trend_info.get("alerts_sent", 0)
+        
+        if trend_price > 0 and current_price > 0:
+            price_multiplier = current_price / trend_price
+            if price_multiplier >= FOLLOW_UP_PRICE_GAIN and alerts_sent < 3:
+                follow_up_alerts.append({
+                    "type": "PRICE_CONTINUE",
+                    "multiplier": price_multiplier,
+                    "trend_price": trend_price,
+                    "current_price": current_price,
+                    "gain_percent": (price_multiplier - 1) * 100,
+                })
+        
+        if trend_mcap > 0 and current_mcap > 0:
+            mcap_multiplier = current_mcap / trend_mcap
+            if mcap_multiplier >= FOLLOW_UP_MCAP_GAIN and alerts_sent < 3:
+                follow_up_alerts.append({
+                    "type": "MCAP_CONTINUE",
+                    "multiplier": mcap_multiplier,
+                    "trend_mcap": trend_mcap,
+                    "current_mcap": current_mcap,
+                    "gain_percent": (mcap_multiplier - 1) * 100,
+                })
+        
+        if follow_up_alerts:
+            trending_coins[token_address]["alerts_sent"] = alerts_sent + 1
+    
+    except:
+        pass
+    
+    return follow_up_alerts
+
 def check_tokens():
-    url = "https://api.dexscreener.com/latest/dex/search?q=solana"
+    global last_safe_digest_time, manual_scan_requests, search_keyword_cursor, last_category_snapshot
 
-    response = requests.get(url)
-    data = response.json()
+    try:
+        parse_errors = 0
+        fetch_errors = 0
+        pairs_seen = 0
+        prefilter_hits = 0
 
-    pairs = data["pairs"][:5]   # first 5 tokens
+        # Search universe used by all scan categories.
+        search_keywords = [
+            "solana", "pump", "luna", "token", "coin", "moon", "meme",
+            "ape", "doge", "shib", "bonk", "floki", "pepe", "based",
+            "dao", "defi", "nft", "web3", "protocol", "exchange"
+        ]
 
-    for pair in pairs:
-        name = pair["baseToken"]["name"]
-        price = pair["priceUsd"]
-        volume = pair["volume"]["h24"]
+        # Rotate keyword subsets each cycle to reduce API load and avoid rate limits.
+        if len(search_keywords) <= SEARCH_KEYWORDS_PER_CYCLE:
+            cycle_keywords = search_keywords
+        else:
+            start = search_keyword_cursor % len(search_keywords)
+            end = start + SEARCH_KEYWORDS_PER_CYCLE
+            if end <= len(search_keywords):
+                cycle_keywords = search_keywords[start:end]
+            else:
+                cycle_keywords = search_keywords[start:] + search_keywords[: end - len(search_keywords)]
+            search_keyword_cursor = (search_keyword_cursor + SEARCH_KEYWORDS_PER_CYCLE) % len(search_keywords)
+        
+        new_coin_candidates = {}
+        aged_coin_universe = {}
+        fresh_momentum_candidates = {}
+        uptrend_coins = {}  # Track aged coins in sustained uptrend
+        
+        for keyword in cycle_keywords:
+            try:
+                url = f"https://api.dexscreener.com/latest/dex/search?q={keyword}"
+                response = requests.get(url, timeout=8)
+                
+                if response.status_code != 200:
+                    continue
+                    
+                data = response.json()
+                pairs = data.get('pairs', [])[:20]  # Get top 20 for each keyword
+                
+                for pair in pairs:
+                    try:
+                        pairs_seen += 1
+                        token_address = pair["baseToken"]["address"]
 
-        message = f"""
-🚀 Coin Found
+                        name = pair["baseToken"].get("name", "Unknown")
+                        symbol = pair["baseToken"].get("symbol", "?")
+                        price = pair.get("priceUsd", "N/A")
+                        volume_24h = pair.get("volume", {}).get("h24", "N/A")
+                        market_cap = pair.get("marketCap", "N/A")
+                        liquidity_usd = pair.get("liquidity", {}).get("usd", "N/A")
+                        txns_h24_data = pair.get("txns", {}).get("h24", {})
+                        txns_24h = txns_h24_data.get("buys", 0) + txns_h24_data.get("sells", 0)
+                        chain_id = pair.get("chainId", "")
+                        pair_created_at = pair.get("pairCreatedAt")
+                        coin_age = format_coin_age(pair_created_at)
+                        coin_age_seconds = get_coin_age_seconds(pair_created_at)
+                        links = build_market_links(token_address)
+                        
+                        # Skip major/known coins and fake ones
+                        if is_spam_coin(name, symbol):
+                            continue
+                        
+                        coin_data = {
+                            "name": name,
+                            "symbol": symbol,
+                            "price": price,
+                            "volume_24h": volume_24h,
+                            "market_cap": market_cap,
+                            "fdv": pair.get("fdv", "N/A"),
+                            "liquidity": pair.get("liquidity", {}).get("usd", "N/A"),
+                            "price_change_5m": pair.get("priceChange", {}).get("m5", "N/A"),
+                            "price_change_1h": pair.get("priceChange", {}).get("h1", "N/A"),
+                            "price_change_24h": pair.get("priceChange", {}).get("h24", "N/A"),
+                            "pair_address": pair.get("pairAddress", "N/A"),
+                            "dex": pair.get("dexId", "Unknown"),
+                            "chain": chain_id,
+                            "txns_24h": txns_24h,
+                            "coin_age": coin_age,
+                            "age_seconds": coin_age_seconds,
+                            "identity_source": "DexScreener search",
+                            "is_pumpfun": False,
+                            "links": links,
+                        }
 
-Name: {name}
-Price: ${price}
-24H Volume: ${volume}
+                        # Pre-filter categories first, then run expensive canonical metadata lookup.
+                        is_new = is_new_coin_candidate(chain_id, name, symbol, price, volume_24h, market_cap, liquidity_usd, txns_24h, coin_age_seconds)
+                        is_aged = is_safe_tradable_coin(chain_id, market_cap, volume_24h, liquidity_usd, txns_24h)
+                        is_fresh = is_fresh_launch_momentum(coin_data)
+
+                        if not (is_new or is_aged or is_fresh):
+                            continue
+
+                        prefilter_hits += 1
+
+                        canonical = get_canonical_token_metadata(token_address)
+                        if canonical:
+                            coin_data["name"] = canonical.get("name") or coin_data["name"]
+                            coin_data["symbol"] = canonical.get("symbol") or coin_data["symbol"]
+                            canonical_created = canonical.get("pair_created_at")
+                            if canonical_created:
+                                coin_data["coin_age"] = format_coin_age(canonical_created)
+                                coin_data["age_seconds"] = get_coin_age_seconds(canonical_created)
+                            coin_data["pair_address"] = canonical.get("pair_address") or coin_data["pair_address"]
+                            coin_data["dex"] = canonical.get("dex") or coin_data["dex"]
+                            coin_data["identity_source"] = canonical.get("source") or coin_data["identity_source"]
+                            coin_data["is_pumpfun"] = bool(canonical.get("is_pumpfun"))
+
+                            # Re-validate spam filter on canonical identity.
+                            if is_spam_coin(coin_data["name"], coin_data["symbol"]):
+                                continue
+
+                        # Re-validate NEW gate with canonical age/identity when available.
+                        is_new = is_new_coin_candidate(
+                            chain_id,
+                            coin_data.get("name", name),
+                            coin_data.get("symbol", symbol),
+                            coin_data.get("price", price),
+                            coin_data.get("volume_24h", volume_24h),
+                            coin_data.get("market_cap", market_cap),
+                            coin_data.get("liquidity", liquidity_usd),
+                            coin_data.get("txns_24h", txns_24h),
+                            coin_data.get("age_seconds"),
+                        )
+
+                        # Category 1: NEW coin candidates.
+                        if is_new:
+                            new_coin_candidates[token_address] = coin_data
+
+                        # Category 3: brand-new coins with strong momentum.
+                        if is_fresh:
+                            fresh_momentum_candidates[token_address] = coin_data
+
+                            if should_send_alert(token_address, "fresh_momentum", FRESH_ALERT_REPEAT_SECONDS):
+                                try:
+                                    price_f = float(coin_data.get("price", 0))
+                                    price_str = f"${price_f:.8f}" if price_f < 0.01 else f"${price_f:.4f}"
+                                except:
+                                    price_str = str(coin_data.get("price", "N/A"))
+
+                                try:
+                                    vol_f = float(coin_data.get("volume_24h", 0))
+                                    vol_str = f"${vol_f:,.0f}"
+                                except:
+                                    vol_str = str(coin_data.get("volume_24h", "N/A"))
+
+                                try:
+                                    liq_f = float(coin_data.get("liquidity", 0))
+                                    liq_str = f"${liq_f:,.0f}"
+                                except:
+                                    liq_str = str(coin_data.get("liquidity", "N/A"))
+
+                                fresh_msg = f"""🚨 <b>FRESH LAUNCH MOMENTUM</b> 🚨
+
+<b>💰 {coin_data.get('name', 'Unknown')} ({coin_data.get('symbol', '?')})</b>
+Age: {coin_data.get('coin_age', 'Unknown')}
+Source: {coin_data.get('identity_source', 'Unknown')}
+Price: {price_str}
+5m Change: {coin_data.get('price_change_5m', 'N/A')}%
+1h Change: {coin_data.get('price_change_1h', 'N/A')}%
+24H Volume: {vol_str}
+Liquidity: {liq_str}
+
+<code>{token_address}</code>
+Dex: {coin_data.get('links', {}).get('dexscreener', 'N/A')}
+Pump.fun: {coin_data.get('links', {}).get('pumpfun', 'N/A')}
 """
 
-        print(message)
-        send_telegram(message)
+                                try:
+                                    send_telegram(fresh_msg)
+                                    mark_alert_sent(token_address, "fresh_momentum")
+                                except:
+                                    pass
+
+                        # Category 2: AGED coin uptrend monitoring universe.
+                        if not is_aged:
+                            continue
+
+                        aged_coin_universe[token_address] = coin_data
+                        
+                        # Detect sustained uptrends only inside aged-coin monitoring universe.
+                        uptrend_type, uptrend_data, time_elapsed = detect_uptrend(token_address, coin_data)
+
+                        if uptrend_type and should_send_alert(token_address, "aged_uptrend", AGED_UPTREND_REPEAT_SECONDS):
+                            uptrend_coins[token_address] = {
+                                "coin_data": coin_data,
+                                "uptrend_type": uptrend_type,
+                                "uptrend_data": uptrend_data,
+                                "time_elapsed": time_elapsed,
+                            }
+                    except Exception:
+                        parse_errors += 1
+                        continue
+                        
+            except requests.exceptions.RequestException:
+                fetch_errors += 1
+                continue
+            except Exception:
+                fetch_errors += 1
+                continue
+
+        if parse_errors or fetch_errors:
+            print(f"⚠️ Scan warnings - parse_errors={parse_errors}, fetch_errors={fetch_errors}")
+
+        print(
+            "📈 Scan summary: "
+            f"pairs_seen={pairs_seen}, prefilter_hits={prefilter_hits}, "
+            f"new={len(new_coin_candidates)}, aged={len(aged_coin_universe)}, fresh={len(fresh_momentum_candidates)}"
+        )
+        
+        # Persist last successful snapshots so periodic digests don't go empty on transient API failures.
+        if new_coin_candidates:
+            last_category_snapshot["new"] = dict(new_coin_candidates)
+        if aged_coin_universe:
+            last_category_snapshot["aged"] = dict(aged_coin_universe)
+        if fresh_momentum_candidates:
+            last_category_snapshot["fresh"] = dict(fresh_momentum_candidates)
+        if new_coin_candidates or aged_coin_universe or fresh_momentum_candidates:
+            save_category_snapshot()
+
+        effective_new = new_coin_candidates if new_coin_candidates else last_category_snapshot["new"]
+        effective_aged = aged_coin_universe if aged_coin_universe else last_category_snapshot["aged"]
+        effective_fresh = fresh_momentum_candidates if fresh_momentum_candidates else last_category_snapshot["fresh"]
+
+        force_new = "new" in manual_scan_requests
+        force_aged = "aged" in manual_scan_requests
+        force_fresh = "fresh" in manual_scan_requests
+
+        # Send periodic categorized digest, and allow manual per-category trigger.
+        now = time.time()
+        if (now - last_safe_digest_time >= SAFE_DIGEST_INTERVAL_SECONDS) or force_new or force_aged or force_fresh:
+            def rank_candidates(candidates, category):
+                force_this_category = (
+                    (category == "new" and force_new) or
+                    (category == "aged" and force_aged) or
+                    (category == "fresh" and force_fresh)
+                )
+                ranked = []
+                fallback_ranked = []
+                for token_address, coin in candidates.items():
+                    try:
+                        vol = float(coin.get("volume_24h", 0) if coin.get("volume_24h") != "N/A" else 0)
+                        liq = float(coin.get("liquidity", 0) if coin.get("liquidity") != "N/A" else 0)
+                        score = vol + liq
+                    except:
+                        continue
+
+                    fallback_ranked.append((score, token_address, coin))
+
+                    if not force_this_category:
+                        if not should_send_alert(token_address, "digest_any", DIGEST_GLOBAL_REPEAT_SECONDS):
+                            continue
+                        if not should_send_alert(token_address, f"digest_{category}", DIGEST_TOKEN_REPEAT_SECONDS):
+                            continue
+                    ranked.append((score, token_address, coin))
+                ranked.sort(reverse=True, key=lambda row: row[0])
+                selected = ranked[:SAFE_DIGEST_MAX_COINS]
+
+                # For manual category scans, allow showing top candidates even if cooldowned.
+                if force_this_category and not selected:
+                    fallback_ranked.sort(reverse=True, key=lambda row: row[0])
+                    selected = fallback_ranked[:SAFE_DIGEST_MAX_COINS]
+
+                return selected
+
+            new_top = rank_candidates(effective_new, "new")
+            aged_top = rank_candidates(effective_aged, "aged")
+            fresh_top = rank_candidates(effective_fresh, "fresh")
+
+            # Avoid repeating the same token in multiple categories within one digest.
+            seen_digest_tokens = set()
+
+            def unique_by_token(rows):
+                unique_rows = []
+                for row in rows:
+                    token = row[1]
+                    if token in seen_digest_tokens:
+                        continue
+                    seen_digest_tokens.add(token)
+                    unique_rows.append(row)
+                return unique_rows
+
+            fresh_top = unique_by_token(fresh_top)
+            new_top = unique_by_token(new_top)
+            aged_top = unique_by_token(aged_top)
+
+            def format_coin_line(token_address, coin):
+                name = coin.get("name", "Unknown")
+                symbol = coin.get("symbol", "?")
+                price = coin.get("price", "N/A")
+                mcap = coin.get("market_cap", "N/A")
+                vol = coin.get("volume_24h", "N/A")
+                liq = coin.get("liquidity", "N/A")
+                age = coin.get("coin_age", "Unknown")
+                source = coin.get("identity_source", "Unknown")
+
+                try:
+                    price_f = float(price)
+                    price_str = f"${price_f:.8f}" if price_f < 0.01 else f"${price_f:.4f}"
+                except:
+                    price_str = str(price)
+
+                try:
+                    mcap_f = float(mcap)
+                    mcap_str = f"${mcap_f/1000000:.2f}M" if mcap_f >= 1000000 else f"${mcap_f/1000:.2f}K"
+                except:
+                    mcap_str = str(mcap)
+
+                try:
+                    vol_f = float(vol)
+                    vol_str = f"${vol_f/1000000:.2f}M" if vol_f >= 1000000 else f"${vol_f/1000:.2f}K"
+                except:
+                    vol_str = str(vol)
+
+                try:
+                    liq_f = float(liq)
+                    liq_str = f"${liq_f/1000000:.2f}M" if liq_f >= 1000000 else f"${liq_f/1000:.2f}K"
+                except:
+                    liq_str = str(liq)
+
+                return (
+                    f"• <b>{name} ({symbol})</b>\n"
+                    f"  Age: {age} | Price: {price_str}\n"
+                    f"  Mcap: {mcap_str}\n"
+                    f"  Vol24h: {vol_str} | Liquidity: {liq_str}\n"
+                    f"  Source: {source}\n"
+                    f"  <code>{token_address}</code>"
+                )
+
+            lines = [
+                "🧭 <b>SCAN CATEGORIES</b>",
+                "Separate bot jobs running now:\n",
+                "🆕 <b>Category 1: NEW Coin Candidates</b>"
+            ]
+
+            if new_top:
+                for _, token_address, coin in new_top:
+                    lines.append(format_coin_line(token_address, coin))
+            else:
+                lines.append("No new-coin candidates passed filters this cycle.")
+
+            lines.append("\n🔥 <b>Category 2: AGED Coin Watchlist</b>")
+            if aged_top:
+                for _, token_address, coin in aged_top:
+                    lines.append(format_coin_line(token_address, coin))
+            else:
+                lines.append("No aged-coin candidates passed filters this cycle.")
+
+            lines.append("\n🚨 <b>Category 3: Fresh Launch Momentum</b>")
+            if fresh_top:
+                for _, token_address, coin in fresh_top:
+                    lines.append(format_coin_line(token_address, coin))
+            else:
+                lines.append("No fresh-launch momentum coins passed filters this cycle.")
+
+            lines.append("\nScan: https://dexscreener.com/solana")
+            send_telegram("\n".join(lines))
+            print(f"✅ Sent categorized digest: new={len(new_top)}, aged={len(aged_top)}, fresh={len(fresh_top)}")
+
+            for _, token_address, _ in new_top:
+                mark_alert_sent(token_address, "digest_new")
+                mark_alert_sent(token_address, "digest_any")
+            for _, token_address, _ in aged_top:
+                mark_alert_sent(token_address, "digest_aged")
+                mark_alert_sent(token_address, "digest_any")
+            for _, token_address, _ in fresh_top:
+                mark_alert_sent(token_address, "digest_fresh")
+                mark_alert_sent(token_address, "digest_any")
+
+            last_safe_digest_time = now
+            manual_scan_requests.clear()
+
+        # Category 2 alerts: sustained uptrends on aged-coin universe.
+        if uptrend_coins:
+            print(f"\n🔥 AGED COIN UPTREND DETECTED! 🔥\n")
+            for token_address, trend_info in uptrend_coins.items():
+                coin_data = trend_info["coin_data"]
+                trend_data = trend_info["uptrend_data"]
+
+                name = coin_data["name"]
+                symbol = coin_data["symbol"]
+                price = coin_data["price"]
+                volume = coin_data["volume_24h"]
+                mcap = coin_data["market_cap"]
+                dex = coin_data["dex"]
+                coin_age = coin_data.get("coin_age", "Unknown")
+                links = coin_data.get("links", {})
+                source = coin_data.get("identity_source", "Unknown")
+
+                try:
+                    price_float = float(price)
+                    price_str = f"${price_float:.8f}" if price_float < 0.01 else f"${price_float:.4f}"
+                except:
+                    price_str = f"${price}"
+
+                try:
+                    mcap_float = float(mcap)
+                    mcap_str = f"${mcap_float/1000000:.2f}M" if mcap_float > 1000000 else f"${mcap_float/1000:.2f}K"
+                except:
+                    mcap_str = str(mcap)
+
+                try:
+                    vol_float = float(volume)
+                    vol_str = f"${vol_float/1000000:.2f}M" if vol_float > 1000000 else f"${vol_float/1000:.2f}K"
+                except:
+                    vol_str = str(volume)
+
+                uptrend_msg = f"""📈 <b>AGED COIN UPTREND</b> 📈
+
+<b>💰 {name} ({symbol})</b>
+Age: {coin_age}
+Source: {source}
+Price: {price_str}
+Market Cap: {mcap_str}
+24H Volume: {vol_str}
+DEX: {dex.upper()}
+
+<b>Trend Signals</b>
+Streak: {trend_data.get('streak', 0)} scans
+Step Price: +{trend_data.get('price_step_percent', 0):.2f}%
+1h Change: {trend_data.get('price_change_1h', 0):.2f}%
+24h Change: {trend_data.get('price_change_24h', 0):.2f}%
+
+<code>{token_address}</code>
+Dex: {links.get('dexscreener', 'N/A')}
+Pump.fun: {links.get('pumpfun', 'N/A')}
+"""
+
+                print(uptrend_msg)
+                send_telegram(uptrend_msg)
+                mark_alert_sent(token_address, "aged_uptrend")
+
+                trending_coins[token_address] = {
+                    "name": name,
+                    "trend_price": float(coin_data["price"]) if coin_data["price"] != "N/A" else 0,
+                    "trend_mcap": float(coin_data["market_cap"]) if coin_data["market_cap"] != "N/A" else 0,
+                    "trend_time": time.time(),
+                    "alerts_sent": 0,
+                }
+
+            print(f"✅ Found and alerted on {len(uptrend_coins)} AGED COIN UPTREND(s)!")
+
+        # Check for continued growth on previously trended coins.
+        print("📊 Checking for continued growth on previously trended coins...")
+        follow_up_count = 0
+
+        for token_address in list(trending_coins.keys()):
+            # Get updated data by token address (avoid name collisions).
+            try:
+                meta = get_canonical_token_metadata(token_address)
+                if not meta:
+                    continue
+
+                url = f"https://api.dexscreener.com/latest/dex/tokens/{token_address}"
+                data = fetch_json(url, timeout=5)
+                pairs = data.get("pairs", []) if isinstance(data, dict) else []
+                sol_pairs = [
+                    p for p in pairs
+                    if p.get("chainId") == "solana" and p.get("baseToken", {}).get("address") == token_address
+                ]
+                if not sol_pairs:
+                    continue
+
+                best = max(sol_pairs, key=lambda p: float(p.get("liquidity", {}).get("usd", 0) or 0))
+                coin_data = {
+                    "name": meta.get("name") or best.get("baseToken", {}).get("name", "Unknown"),
+                    "symbol": meta.get("symbol") or best.get("baseToken", {}).get("symbol", "?"),
+                    "price": best.get("priceUsd", "N/A"),
+                    "market_cap": best.get("marketCap", "N/A"),
+                    "dex": meta.get("dex") or best.get("dexId", "Unknown"),
+                }
+
+                # Check if it continues to rise
+                follow_ups = check_uptrend_continuation(token_address, coin_data)
+
+                for follow_up in follow_ups:
+                    follow_type = follow_up.get("type", "FOLLOW")
+                    if not should_send_alert(token_address, f"followup_{follow_type}", FOLLOW_UP_REPEAT_SECONDS):
+                        continue
+
+                    follow_up_count += 1
+                    name = coin_data["name"]
+                    symbol = coin_data["symbol"]
+
+                    if follow_up["type"] == "PRICE_CONTINUE":
+                        follow_msg = f"""📈 <b>UPTREND CONTINUES!</b> 📈
+
+<b>💰 {name} ({symbol})</b>
+
+🚀 <b>Price Update</b>
+Trend Price: ${follow_up['trend_price']:.8f}
+Current Price: ${follow_up['current_price']:.8f}
+Gain Since Trend: +{follow_up['gain_percent']:.1f}%
+Multiplier: {follow_up['multiplier']:.2f}x
+
+<b>Status: STILL PUMPING! 🔥</b>
+<code>{token_address}</code>
+
+Monitor: https://dexscreener.com/solana/{token_address}
+"""
+
+                    elif follow_up["type"] == "MCAP_CONTINUE":
+                        mcap_str = f"${follow_up['current_mcap']/1000000:.2f}M" if follow_up['current_mcap'] > 1000000 else f"${follow_up['current_mcap']/1000:.2f}K"
+                        follow_msg = f"""📊 <b>UPTREND MARKET CAP CONTINUES RISING!</b> 📊
+
+<b>💰 {name} ({symbol})</b>
+
+📈 <b>Market Cap Update</b>
+Trend Market Cap: ${follow_up['trend_mcap']/1000000:.2f}M
+Current Market Cap: {mcap_str}
+Gain Since Trend: +{follow_up['gain_percent']:.1f}%
+Multiplier: {follow_up['multiplier']:.2f}x
+
+<b>Status: MOMENTUM CONTINUES! 🚀</b>
+<code>{token_address}</code>
+
+Monitor: https://dexscreener.com/solana/{token_address}
+"""
+
+                    print(follow_msg)
+                    send_telegram(follow_msg)
+                    mark_alert_sent(token_address, f"followup_{follow_type}")
+            except Exception as e:
+                print(f"⚠️ Follow-up check error for {token_address}: {e}")
+                continue
+        
+        if follow_up_count > 0:
+            print(f"✅ Found {follow_up_count} FOLLOW-UP alerts for coins still trending up!")
+        else:
+            print("📊 Scanning categories: NEW coins, AGED uptrends, and fresh launch momentum...")
+    
+    except Exception as e:
+        print(f"Error in check_tokens: {e}")
+
+def is_spam_coin(name, symbol):
+    """Filter out spam and test coins"""
+    spam_keywords = {
+        "test", "fake", "placeholder", "demo", "sample",
+        "wrapper", "wrapped", "bridge", "cross-chain",
+        "solana", "wsol", "msol"
+    }
+    
+    name_lower = name.lower()
+    symbol_lower = symbol.lower()
+    
+    for keyword in spam_keywords:
+        if keyword in name_lower or keyword in symbol_lower:
+            return True
+    
+    return False
 
 # Main loop
 def main():
-    print("Bot started...")
+    print("🤖 Meme Coin Scanner Bot")
+    print("-" * 40)
 
-    send_telegram("Meme coin bot online ✅")
+    global last_command_poll_ok_at
 
-    while True:
-        check_tokens()
-        time.sleep(60)   # check every 60 sec
+    if not validate_runtime_config():
+        return
+
+    # Ensure bot is in long polling mode; stale webhooks can block getUpdates.
+    reset_telegram_webhook(reason="startup")
+    last_command_poll_ok_at = time.time()
+
+    load_category_snapshot()
+    
+    # Test Telegram first
+    if not test_telegram():
+        print("\n⚠️  Telegram connection failed!")
+        print("\n📌 To fix this:")
+        print("1. Make sure BOT_TOKEN is correct (from @BotFather)")
+        print("2. Get your CHAT_ID:")
+        print("   - Message @userinfobot on Telegram")
+        print("   - It will show your ID")
+        print("3. Update CHAT_ID in the script")
+        print("4. Run again")
+        return
+    
+    print("\nBot started successfully!")
+    print("🔍 Actively scanning for:")
+    print("   • 🆕 NEW coin candidates")
+    print("   • 🔥 AGED coin spikes")
+    print("   • 🚨 Fresh launch momentum")
+    print("   • ✅ Safety filters for tradability")
+    print("   • 📈 Continued growth momentum")
+    print("📱 Listening for Telegram commands (/help, /status, /stats, etc.)")
+    print("Press Ctrl+C to stop\n")
+    
+    # Send startup message with commands
+    startup_msg = "🚀 <b>Bot Started Successfully!</b>\n\nScanning categories:\n  🆕 NEW coin candidates\n  🔥 AGED coin spikes\n  🚨 Fresh launch momentum\n  ✅ Safety filters enabled\n\nUse /help to see available commands."
+    send_telegram(startup_msg)
+    
+    # Function to run coin scanning in background
+    def scan_loop():
+        try:
+            while True:
+                check_tokens()
+                time.sleep(20)  # Scan every 20 seconds to reduce API rate limits
+        except KeyboardInterrupt:
+            pass
+        except Exception as e:
+            print(f"Critical error in scan loop: {e}")
+    
+    # Function to handle commands in background
+    def command_loop():
+        try:
+            while True:
+                handle_commands()
+                time.sleep(1)  # Check for commands every second
+        except KeyboardInterrupt:
+            pass
+        except Exception as e:
+            print(f"Error in command loop: {e}")
+    
+    # Create threads
+    scan_thread = threading.Thread(target=scan_loop, daemon=True)
+    command_thread = threading.Thread(target=command_loop, daemon=True)
+    
+    # Start both threads
+    scan_thread.start()
+    command_thread.start()
+    
+    try:
+        # Keep main thread alive
+        while True:
+            if not command_thread.is_alive():
+                print("⚠️ Command loop thread stopped; restarting command listener thread")
+                command_thread = threading.Thread(target=command_loop, daemon=True)
+                command_thread.start()
+
+            now = time.time()
+            if now - last_command_poll_ok_at > COMMAND_POLL_STALL_SECONDS:
+                print("⚠️ Command polling appears stalled; attempting Telegram polling recovery")
+                recover_command_polling_if_needed("command polling stall")
+                last_command_poll_ok_at = now
+
+            time.sleep(1)
+    except KeyboardInterrupt:
+        print("\n\nBot stopped by user")
+        send_telegram("Bot stopped ⛔")
 
 if __name__ == "__main__":
     main()

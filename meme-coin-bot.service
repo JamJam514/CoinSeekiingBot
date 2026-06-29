@@ -1,0 +1,16 @@
+[Unit]
+Description=Meme Coin Scanner Bot
+After=network.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/workspaces/CoinSeekiingBot
+ExecStart=/usr/bin/python3 /workspaces/CoinSeekiingBot/Seeking\ Bot
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

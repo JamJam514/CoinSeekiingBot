@@ -1,0 +1,3 @@
+#!/bin/bash
+# Quick shortcut: ./logs
+exec "$(dirname "$0")/bot" logs
