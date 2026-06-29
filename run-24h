@@ -1,0 +1,18 @@
+#!/bin/bash
+# Quick shortcut: ./run-24h
+
+set -e
+
+ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
+cd "$ROOT_DIR"
+
+chmod +x "$ROOT_DIR/monitor-24h.sh"
+
+if pgrep -f "monitor-24h.sh" >/dev/null; then
+  echo "24h watchdog is already running"
+  exit 0
+fi
+
+nohup "$ROOT_DIR/monitor-24h.sh" >/dev/null 2>&1 &
+echo "Started 24h watchdog in background"
+echo "Watchdog log: $ROOT_DIR/logs/watchdog-24h.log"

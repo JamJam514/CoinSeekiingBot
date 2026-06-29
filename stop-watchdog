@@ -1,0 +1,9 @@
+#!/bin/bash
+# Quick shortcut: ./stop-watchdog
+
+if pgrep -f "monitor-forever.sh|monitor-24h.sh" >/dev/null; then
+  pkill -f "monitor-forever.sh|monitor-24h.sh"
+  echo "Stopped watchdog process(es)"
+else
+  echo "No watchdog process is running"
+fi
